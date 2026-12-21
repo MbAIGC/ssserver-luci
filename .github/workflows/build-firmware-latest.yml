@@ -148,7 +148,7 @@ jobs:
           done
           make defconfig
           echo '== 精简校验（失败即中止）=='
-          for bad in luci-theme-design luci-theme-material luci-theme-openwrt luci-theme-openwrt-2020 luci-app-ssr-plus; do
+          for bad in luci-theme-design luci-app-design-config luci-theme-material luci-theme-openwrt luci-theme-openwrt-2020 luci-app-ssr-plus; do
             if grep -qxF "CONFIG_PACKAGE_${bad}=y" .config; then
               echo "ERROR: ${bad} 仍被选中（target.mk 裁剪未生效）" >&2
               exit 1

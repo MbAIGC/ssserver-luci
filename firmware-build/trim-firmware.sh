@@ -38,7 +38,9 @@ fi
 TARGET_MK="include/target.mk"
 if [ -f "$TARGET_MK" ]; then
 	cp -f "$TARGET_MK" "$TARGET_MK.trim-orig"
-	for pkg in luci-theme-design luci-app-ssr-plus; do
+	# luci-app-design-config 是 luci-theme-design 提供的虚拟包（PKG_PROVIDES），
+	# 只删主题不删虚拟包时，依赖解析仍会把 luci-theme-design 拉回来。
+	for pkg in luci-theme-design luci-app-design-config luci-app-ssr-plus; do
 		if grep -q "$pkg" "$TARGET_MK"; then
 			sed -i "s/${pkg} //g" "$TARGET_MK"
 			echo "  target.mk: 移除 $pkg"
