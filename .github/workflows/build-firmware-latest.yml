@@ -40,6 +40,7 @@ jobs:
           echo "build_date=$build_date" >> "$GITHUB_OUTPUT"
           echo "tag=LEDE-R${build_date}" >> "$GITHUB_OUTPUT"
           echo "ipk_tag=LEDE-ipk-R${build_date}" >> "$GITHUB_OUTPUT"
+          echo "apk_tag=LEDE-apk-R${build_date}" >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
 
       - name: Free disk space
@@ -188,20 +189,37 @@ jobs:
           make -j"$(nproc)" V=s
 
       - name: Collect artifacts
+        id: collect
         if: always()
         run: |
           set -eux
-          mkdir -p "$GITHUB_WORKSPACE/artifacts/ipk"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts/pkgs"
           cp -v openwrt/bin/targets/x86/64/*combined-efi.img.gz \
             "$GITHUB_WORKSPACE/artifacts/lede-x86-64-generic-squashfs-combined-efi.img.gz"
-          # 顺带提取插件 ipk（找不到的自动跳过）
+          # 顺带提取插件包（opkg 固件是 .ipk，apk 固件是 .apk；找不到的自动跳过）
           set +e
-          find openwrt/bin/packages -name '*.ipk' \
-            | grep -iE '/(luci-app-(openclash|passwall|ddns-go)|luci-i18n-(base|passwall|ddns-go)-zh-cn|ssserver-luci|shadowsocks-rust-|ddns-go_|sing-box|chinadns-ng|dns2socks|microsocks|ipt2socks|simple-obfs-client|geoview|tcping)' \
-            | while read -r f; do cp -f "$f" "$GITHUB_WORKSPACE/artifacts/ipk/"; done
+          find openwrt/bin/packages -type f \( -name '*.ipk' -o -name '*.apk' \) \
+            | grep -iE '/(luci-app-(openclash|passwall|ddns-go)|luci-i18n-(base|passwall|ddns-go)-zh-cn|ssserver-luci|shadowsocks-rust-|ddns-go[-_]|sing-box|chinadns-ng|dns2socks|microsocks|ipt2socks|simple-obfs-client|geoview|tcping)' \
+            | while read -r f; do cp -f "$f" "$GITHUB_WORKSPACE/artifacts/pkgs/"; done
           set -e
-          echo '== ipk =='
-          ls -lh "$GITHUB_WORKSPACE/artifacts/ipk" || true
+          if compgen -G "$GITHUB_WORKSPACE/artifacts/pkgs/*.apk" >/dev/null; then
+            pkg_ext=apk
+            pkg_tag="${{ steps.ver.outputs.apk_tag }}"
+          elif compgen -G "$GITHUB_WORKSPACE/artifacts/pkgs/*.ipk" >/dev/null; then
+            pkg_ext=ipk
+            pkg_tag="${{ steps.ver.outputs.ipk_tag }}"
+          else
+            pkg_ext=""
+            pkg_tag=""
+          fi
+          pkg_count="$(find "$GITHUB_WORKSPACE/artifacts/pkgs" -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) | wc -l)"
+          {
+            echo "pkg_ext=${pkg_ext}"
+            echo "pkg_tag=${pkg_tag}"
+            echo "pkg_count=${pkg_count}"
+          } >> "$GITHUB_OUTPUT"
+          echo "== packages (${pkg_ext:-none}, ${pkg_count}) =="
+          ls -lh "$GITHUB_WORKSPACE/artifacts/pkgs" || true
           ls -lh "$GITHUB_WORKSPACE/artifacts"
 
       - name: Publish firmware release
@@ -217,9 +235,10 @@ jobs:
           MANIFEST="$(ls "$GITHUB_WORKSPACE"/openwrt/bin/targets/x86/64/*.manifest | head -n1)"
           COUNT="$(wc -l < "$MANIFEST")"
           TAG="${{ steps.ver.outputs.tag }}"
-          IPK_TAG="${{ steps.ver.outputs.ipk_tag }}"
+          PKG_TAG="${{ steps.collect.outputs.pkg_tag }}"
+          PKG_EXT="${{ steps.collect.outputs.pkg_ext }}"
+          PKG_COUNT="${{ steps.collect.outputs.pkg_count }}"
           NOTES="$RUNNER_TEMP/notes.md"
-          IPK_COUNT="$(ls ipk/*.ipk 2>/dev/null | wc -l)"
           {
             echo "Lean LEDE x86-64 固件"
             echo
@@ -239,7 +258,11 @@ jobs:
             echo
             echo '首次启动：LAN `192.168.1.253`，root 密码 `password`，请立即修改。'
             echo
-            echo "配套插件 ipk 见 [\`${IPK_TAG}\`](../${IPK_TAG})（${IPK_COUNT} 个）。"
+            if [ "${PKG_COUNT}" = "0" ]; then
+              echo "配套插件：本次未提取到 .ipk/.apk。"
+            else
+              echo "配套插件 ${PKG_EXT} 见 [\`${PKG_TAG}\`](../${PKG_TAG})（${PKG_COUNT} 个）。"
+            fi
           } > "$NOTES"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release view "$TAG" --json assets --jq '.assets[].name' | while read -r a; do
@@ -253,66 +276,75 @@ jobs:
           fi
           echo "firmware: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
 
-      - name: Publish ipk release
+      - name: Publish package release
         if: success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eux
           cd "$GITHUB_WORKSPACE/artifacts"
-          IPK_TAG="${{ steps.ver.outputs.ipk_tag }}"
+          PKG_TAG="${{ steps.collect.outputs.pkg_tag }}"
+          PKG_EXT="${{ steps.collect.outputs.pkg_ext }}"
           FW_TAG="${{ steps.ver.outputs.tag }}"
-          shopt -s nullglob
-          IPKS=(ipk/*.ipk)
-          shopt -u nullglob
-          if [ ${#IPKS[@]} -eq 0 ]; then
-            echo "== 没有提取到 ipk，跳过"
+          if [ -z "${PKG_EXT}" ]; then
+            echo "== 没有提取到 ipk/apk，跳过"
             exit 0
           fi
-          NOTES="$RUNNER_TEMP/ipk-notes.md"
+          shopt -s nullglob
+          PKGS=(pkgs/*.${PKG_EXT})
+          shopt -u nullglob
+          if [ ${#PKGS[@]} -eq 0 ]; then
+            echo "== 没有提取到 ${PKG_EXT}，跳过"
+            exit 0
+          fi
+          NOTES="$RUNNER_TEMP/pkg-notes.md"
           {
-            echo "插件 ipk（与固件 \`${FW_TAG}\` 同一次构建）"
+            echo "插件 ${PKG_EXT}（与固件 \`${FW_TAG}\` 同一次构建）"
             echo
             echo "| 项 | 值 |"
             echo "|---|---|"
             echo "| 源码 | \`coolsnowwolf/lede@${{ steps.src.outputs.sha }}\` |"
-            echo "| 数量 | ${#IPKS[@]} |"
+            echo "| 数量 | ${#PKGS[@]} |"
             echo
             echo '```'
-            ls ipk/*.ipk | sed 's#ipk/##' | sort
+            ls pkgs/*.${PKG_EXT} | sed 's#pkgs/##' | sort
             echo '```'
             echo
-            echo '安装：`opkg install <name>.ipk`；依赖缺失时先装对应依赖包。'
+            if [ "${PKG_EXT}" = "apk" ]; then
+              echo '安装：`apk add --allow-untrusted <name>.apk`；依赖缺失时先装对应依赖包。'
+            else
+              echo '安装：`opkg install <name>.ipk`；依赖缺失时先装对应依赖包。'
+            fi
           } > "$NOTES"
-          if gh release view "$IPK_TAG" >/dev/null 2>&1; then
-            gh release view "$IPK_TAG" --json assets --jq '.assets[].name' | while read -r a; do
+          if gh release view "$PKG_TAG" >/dev/null 2>&1; then
+            gh release view "$PKG_TAG" --json assets --jq '.assets[].name' | while read -r a; do
               [ -z "$a" ] && continue
-              gh release delete-asset "$IPK_TAG" "$a" -y || true
+              gh release delete-asset "$PKG_TAG" "$a" -y || true
             done
-            gh release upload "$IPK_TAG" "${IPKS[@]}" --clobber
-            gh release edit "$IPK_TAG" --notes-file "$NOTES"
+            gh release upload "$PKG_TAG" "${PKGS[@]}" --clobber
+            gh release edit "$PKG_TAG" --notes-file "$NOTES"
           else
-            gh release create "$IPK_TAG" --title "$IPK_TAG" --notes-file "$NOTES" --prerelease "${IPKS[@]}"
+            gh release create "$PKG_TAG" --title "$PKG_TAG" --notes-file "$NOTES" --prerelease "${PKGS[@]}"
           fi
-          echo "ipk: https://github.com/$GITHUB_REPOSITORY/releases/tag/$IPK_TAG"
+          echo "${PKG_EXT}: https://github.com/$GITHUB_REPOSITORY/releases/tag/$PKG_TAG"
 
-      - name: Prune old ipk releases
+      - name: Prune old package releases
         if: success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eux
-          # 只保留最近 3 个 ipk Release，其余连 tag 一起删除
+          # ipk / apk 各自只保留最近 3 个 Release，其余连 tag 一起删除
           gh release list --limit 100 --json tagName,createdAt \
-            --jq '[.[] | select(.tagName | startswith("LEDE-ipk-"))] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' \
+            --jq '[.[] | select((.tagName | startswith("LEDE-ipk-")) or (.tagName | startswith("LEDE-apk-")))] | group_by(if (.tagName | startswith("LEDE-ipk-")) then "ipk" else "apk" end) | map(sort_by(.createdAt) | reverse | .[3:]) | [][].tagName' \
             | while read -r old; do
                 [ -z "$old" ] && continue
-                echo "== 删除旧 ipk release: $old"
+                echo "== 删除旧 package release: $old"
                 gh release delete "$old" --cleanup-tag -y || true
               done
-          echo "== 保留的 ipk Release："
+          echo "== 保留的 ipk/apk Release："
           gh release list --limit 100 --json tagName,createdAt \
-            --jq '[.[] | select(.tagName | startswith("LEDE-ipk-"))] | sort_by(.createdAt) | reverse | .[] | .tagName'
+            --jq '[.[] | select(.tagName | test("^LEDE-(ipk|apk)-"))] | sort_by(.createdAt) | reverse | .[].tagName'
 
       - name: Upload artifact
         if: always()
